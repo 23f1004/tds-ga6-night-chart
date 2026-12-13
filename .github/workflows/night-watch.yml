@@ -69,7 +69,7 @@ jobs:
           fi
 
       - name: Hand over to a fresh run
-        if: always() && steps.done.outputs.done != '1' && (inputs.mode || 'watch') == 'watch'
+        if: success() && steps.done.outputs.done != '1' && (inputs.mode || 'watch') == 'watch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
