@@ -62,14 +62,16 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            curl -s -o /dev/null "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+          TOKEN=$(printf '%s' "$TELEGRAM_BOT_TOKEN" | tr -d '[:space:]')
+          CHAT=$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')
+          if [ -n "$TOKEN" ] && [ -n "$CHAT" ]; then
+            curl -s -o /dev/null "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${CHAT}" \
               --data-urlencode "text=❌ GA6 chart robot #${{ github.run_number }} FAILED. Open: ${RUN_URL}"
           fi
 
       - name: Hand over to a fresh run
-        if: always() && steps.done.outputs.done != '1' && (inputs.mode || 'watch') == 'watch'
+        if: success() && steps.done.outputs.done != '1' && (inputs.mode || 'watch') == 'watch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
