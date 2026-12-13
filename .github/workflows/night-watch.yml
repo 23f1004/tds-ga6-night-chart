@@ -45,6 +45,8 @@ jobs:
           GA6_URL: ${{ secrets.GA6_URL }}
           LOGIN_STATE_B64: ${{ secrets.LOGIN_STATE_B64 }}
           AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MODE: ${{ inputs.mode || 'watch' }}
           RUN_MINUTES: "340"
           POLL_SECONDS: "30"
@@ -52,6 +54,19 @@ jobs:
           git config user.name "night-chart-agent"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python agent.py
+
+      - name: Tell Telegram if this run failed
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -s -o /dev/null "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=❌ GA6 chart robot #${{ github.run_number }} FAILED. Open: ${RUN_URL}"
+          fi
 
       - name: Hand over to a fresh run
         if: always() && steps.done.outputs.done != '1' && (inputs.mode || 'watch') == 'watch'
