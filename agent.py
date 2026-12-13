@@ -42,7 +42,7 @@ import sys
 import time
 import urllib.request
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, parse_qs
 
 from playwright.sync_api import sync_playwright
@@ -53,6 +53,8 @@ RUN_MINUTES = float(os.environ.get("RUN_MINUTES", "340"))
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "30"))
 QUESTION_TITLE = "The chart without a CSV"
 NO_CHART_TEXT = "No chart currently available"
+HEARTBEAT_MINUTES = float(os.environ.get("HEARTBEAT_MINUTES", "30"))
+IST = timezone(timedelta(hours=5, minutes=30))
 
 CODE_RE = re.compile(r"\bD\d{1,3}\b")
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -496,6 +498,24 @@ def read_chart(context, chart_url):
 # --------------------------------------------------------------------------
 # GitHub publishing
 # --------------------------------------------------------------------------
+def heartbeat(stats):
+    """Every HEARTBEAT_MINUTES: a short health report to Telegram, like a fitness tracker."""
+    now = time.time()
+    fmt = lambda t: datetime.fromtimestamp(t, IST).strftime("%I:%M %p") if t else "never"
+    total = stats["period_ok"] + stats["period_fail"]
+    expected = int((now - stats["period_start"]) / (POLL_SECONDS + 4))  # +~4 s for click/refresh
+    healthy = stats["period_ok"] > 0 and stats["period_fail"] <= max(1, total // 10)
+    up_min = int((now - stats["start"]) / 60)
+    notify("💓 Heartbeat - monitoring " + ("healthy" if healthy else "having PROBLEMS") + "\n"
+           f"Period: {fmt(stats['period_start'])} - {fmt(now)} IST\n"
+           f"Checks: {stats['period_ok']} ok, {stats['period_fail']} failed (about {expected} expected)\n"
+           f"Last successful check: {fmt(stats['last_ok'])} IST\n"
+           f"Chart: {stats['chart']}\n"
+           f"Question 2 best score: {stats['score'] if stats['score'] is not None else '?'}/1\n"
+           f"Uptime this run: {up_min // 60}h {up_min % 60}m | lifetime checks: {stats['ok']}")
+    stats.update(period_start=now, period_ok=0, period_fail=0)
+
+
 def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -555,10 +575,17 @@ def mark_done():
 # The GA6 page
 # --------------------------------------------------------------------------
 def question_block(page):
-    xp = (f"xpath=//*[contains(normalize-space(text()), '{QUESTION_TITLE}')]"
-          f"/ancestor::*[.//button[contains(normalize-space(.), 'Submit')]][1]")
-    loc = page.locator(xp)
-    return loc.first if loc.count() else None
+    """The card of question 2 only: the closest container around its title that also holds
+    its own 'Refresh status' / 'Check' / 'Submit' button (not the whole page)."""
+    title = f"//*[contains(normalize-space(text()), '{QUESTION_TITLE}')]"
+    for btn in ("Refresh status", "Submit", "Check"):
+        loc = page.locator(f"xpath={title}/ancestor::*[.//button[contains(normalize-space(.), '{btn}')]][1]")
+        if loc.count():
+            block = loc.first
+            # if this container also holds another question, it is too big -> try the next button
+            if block.inner_text().count("(1 mark)") + block.inner_text().count(" marks)") <= 1:
+                return block
+    return None
 
 
 def best_score(block):
@@ -575,9 +602,17 @@ def chart_link(block):
 
 def submit(page, link):
     block = question_block(page)
-    box = block.locator("input[type='url'], input[type='text'], textarea").last
-    box.fill(link)
-    block.get_by_role("button", name=re.compile("Submit", re.I)).first.click()
+    box = block.locator("input[type='url']")
+    if not box.count():
+        box = block.locator("input[placeholder*='github' i], input[placeholder*='permalink' i], "
+                            "input[aria-label*='permalink' i]")
+    if not box.count():
+        box = block.locator("input[type='text'], input:not([type]), textarea")
+    box.last.fill(link)
+    btn = block.get_by_role("button", name=re.compile(r"Submit", re.I))
+    if not btn.count():
+        btn = block.get_by_role("button", name=re.compile(r"grade|Check", re.I))
+    btn.first.click()
     page.wait_for_timeout(15000)
     block = question_block(page)
     for line in block.inner_text().splitlines():
@@ -628,7 +663,13 @@ def main():
 
         tried = set()
         last_reload = time.time()
+        stats = {"ok": 0, "fail": 0, "last_ok": None, "chart": "Unavailable", "score": best_score(block),
+                 "start": time.time(), "period_start": time.time(), "period_ok": 0, "period_fail": 0}
+        last_beat = time.time()
         while time.time() < deadline:
+            if time.time() - last_beat >= HEARTBEAT_MINUTES * 60:
+                heartbeat(stats)
+                last_beat = time.time()
             try:
                 if time.time() - last_reload > 600:  # reload every 10 min to keep the session fresh
                     block = open_ga6(page)
@@ -649,9 +690,15 @@ def main():
                     refresh.first.click()
                     page.wait_for_timeout(3000)
                 block = question_block(page)
+                stats["score"] = best_score(block)
+                stats["ok"] += 1
+                stats["period_ok"] += 1
+                stats["last_ok"] = time.time()
                 if NO_CHART_TEXT in block.inner_text():
+                    stats["chart"] = "Unavailable"
                     time.sleep(POLL_SECONDS)
                     continue
+                stats["chart"] = "OPEN"
 
                 link_el = chart_link(block)
                 if not link_el:
@@ -687,8 +734,11 @@ def main():
                     mark_done()
                     return
             except Exception as e:
+                stats["fail"] += 1
+                stats["period_fail"] += 1
                 notify(f"⚠️ Error ({type(e).__name__}): {scrub(str(e))[:300]} - continuing.")
                 time.sleep(POLL_SECONDS)
+        heartbeat(stats)
         notify("🔁 Shift over (no chart yet). Handing over to a fresh run.")
         browser.close()
 
