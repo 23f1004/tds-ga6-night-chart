@@ -29,6 +29,7 @@ Secrets come from environment variables and are never printed:
   RUN_MINUTES      how long one run keeps watching (default 340)
   POLL_SECONDS     default 30
   MODE             "watch" (default) or "check" (login test only)
+  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID   optional: send progress messages to Telegram
 """
 
 import base64
@@ -84,6 +85,32 @@ def scrub(text):
     text = EMAIL_RE.sub("[email]", text)
     text = re.sub(r"quizSign=[^&\s\"']+", "quizSign=[hidden]", text)
     return text
+
+
+_LAST_SENT = {}
+
+
+def notify(msg):
+    """Log the message and also send it to Telegram (if the two secrets are set).
+    The same message is sent at most once every 30 minutes, so errors don't spam."""
+    log(msg)
+    if time.time() - _LAST_SENT.get(msg, 0) < 1800:
+        return
+    _LAST_SENT[msg] = time.time()
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        return
+    mask(token)
+    run = os.environ.get("GITHUB_RUN_NUMBER", "")
+    text = scrub(f"🤖 GA6 chart robot{(' #' + run) if run else ''}\n{msg}")[:4000]
+    data = json.dumps({"chat_id": chat, "text": text, "disable_web_page_preview": True}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception as e:
+        log(f"Telegram message failed: {type(e).__name__}")
 
 
 # --------------------------------------------------------------------------
@@ -589,13 +616,14 @@ def main():
 
         block = open_ga6(page)
         if not block:
-            log("Could not find question 2 on the GA6 page. Most likely the saved login has expired "
+            notify("❌ Could not find question 2 on the GA6 page. Most likely the saved login has expired "
                 "-> run save_login.py again and update LOGIN_STATE_B64.")
             sys.exit(1)
-        log(f"Logged in OK. Question 2 found. Best score now: {best_score(block)}")
+        notify(f"✅ On duty. Logged in OK, question 2 found. Best score now: {best_score(block)}. "
+               f"Checking every {int(POLL_SECONDS)}s for the next {int(RUN_MINUTES)} min.")
         if MODE == "check":
             status = "NO chart open" if NO_CHART_TEXT in block.inner_text() else "chart MAY be open"
-            log(f"Status: {status}. Login check finished.")
+            notify(f"Login check finished. Status: {status}.")
             return
 
         tried = set()
@@ -606,13 +634,14 @@ def main():
                     block = open_ga6(page)
                     last_reload = time.time()
                     if not block:
-                        log("Lost the question block (login expired?) - retrying in a minute.")
+                        notify("⚠️ Lost question 2 on the GA6 page (login expired?). Retrying in a minute. "
+                               "If this repeats, run save_login.py again and update LOGIN_STATE_B64.")
                         time.sleep(60)
                         continue
                 block = question_block(page)
                 score = best_score(block)
                 if score is not None and score >= 1:
-                    log("Best score is already 1. Marking DONE.")
+                    notify("🏆 Best score is already 1. Marking DONE, robot stops.")
                     mark_done()
                     return
                 refresh = block.get_by_role("button", name=re.compile("Refresh", re.I))
@@ -632,10 +661,10 @@ def main():
                 for vals in parse_qs(urlparse(url).query).values():
                     for v in vals:
                         mask(v)
-                log("Chart looks OPEN - reading it now.")
+                notify("📈 Chart is OPEN! Reading it now...")
                 assignment, candidates, dump = read_chart(context, url)
                 if not assignment:
-                    log("Could not find the assignment ID on the chart page; will retry.")
+                    notify("⚠️ Could not find the assignment ID on the chart page; will retry.")
                     time.sleep(POLL_SECONDS)
                     continue
                 mask_free = [c for c in candidates if json.dumps(c[1], sort_keys=True) not in tried]
@@ -645,22 +674,22 @@ def main():
                     if llm and llm["values"] and json.dumps(llm["values"], sort_keys=True) not in tried:
                         mask_free = [("llm", llm["values"])]
                 if not mask_free:
-                    log("No new candidate answers. Waiting and re-reading the chart.")
+                    notify("⚠️ No new candidate answers. Waiting and re-reading the chart.")
                     time.sleep(POLL_SECONDS * 2)
                     continue
                 label, values = mask_free[0]
                 tried.add(json.dumps(values, sort_keys=True))
-                log(f"Submitting candidate from {label} with {len(values)} dates.")
+                notify(f"📝 Submitting answer from {label} with {len(values)} dates.")
                 link = publish(assignment, values, label)
                 score = submit(page, link)
-                log(f"Best score after submit: {score}")
+                notify(f"🎯 Submitted {link}\nBest score after submit: {score}" + (" 🎉" if score and score >= 1 else ""))
                 if score is not None and score >= 1:
                     mark_done()
                     return
             except Exception as e:
-                log(f"Error ({type(e).__name__}): {scrub(str(e))[:300]} - continuing.")
+                notify(f"⚠️ Error ({type(e).__name__}): {scrub(str(e))[:300]} - continuing.")
                 time.sleep(POLL_SECONDS)
-        log("This run's time is up; the workflow will hand over to a fresh run.")
+        notify("🔁 Shift over (no chart yet). Handing over to a fresh run.")
         browser.close()
 
 
