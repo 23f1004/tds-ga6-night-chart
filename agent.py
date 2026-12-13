@@ -575,17 +575,31 @@ def mark_done():
 # The GA6 page
 # --------------------------------------------------------------------------
 def question_block(page):
-    """The card of question 2 only: the closest container around its title that also holds
-    its own 'Refresh status' / 'Check' / 'Submit' button (not the whole page)."""
-    title = f"//*[contains(normalize-space(text()), '{QUESTION_TITLE}')]"
-    for btn in ("Refresh status", "Submit", "Check"):
-        loc = page.locator(f"xpath={title}/ancestor::*[.//button[contains(normalize-space(.), '{btn}')]][1]")
-        if loc.count():
-            block = loc.first
-            # if this container also holds another question, it is too big -> try the next button
-            if block.inner_text().count("(1 mark)") + block.inner_text().count(" marks)") <= 1:
-                return block
-    return None
+    """The card of question 2 only. Tries several ways, smallest container first:
+    1. closest container around the title that also shows 'Best score' / the chart status
+    2. closest container around the title with a Refresh / Submit / Check button
+    3. (old way) any container around the title with a Submit button"""
+    titles = [
+        f"//*[text()[contains(normalize-space(.), '{QUESTION_TITLE}')]]",   # any text node of the element
+        f"//*[contains(normalize-space(.), '{QUESTION_TITLE}') and not(*[contains(normalize-space(.), '{QUESTION_TITLE}')])]",
+    ]
+    marks = ("Best score", NO_CHART_TEXT, "Refresh status", "Submit and grade", "Open your chart")
+    conds = [f"contains(normalize-space(.), '{m}')" for m in marks]
+    conds += [f".//*[self::button or self::a or self::input][contains(normalize-space(.), '{b}') or contains(@value, '{b}')]"
+              for b in ("Refresh", "Submit", "Check")]
+    for title in titles:
+        for cond in conds:
+            loc = page.locator(f"xpath=({title})[1]/ancestor-or-self::*[{cond}][1]")
+            try:
+                if loc.count():
+                    block = loc.first
+                    text = block.inner_text()
+                    if QUESTION_TITLE in text and (text.count("(1 mark)") + text.count(" marks)")) <= 1:
+                        return block
+            except Exception:
+                continue
+    loc = page.locator(f"xpath={titles[0]}/ancestor::*[.//button[contains(normalize-space(.), 'Submit')]][1]")
+    return loc.first if loc.count() else None
 
 
 def best_score(block):
@@ -623,7 +637,11 @@ def submit(page, link):
 
 def open_ga6(page):
     page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
-    page.wait_for_timeout(4000)
+    try:  # questions may appear only after the page checks the login; wait up to 30 s
+        page.get_by_text(QUESTION_TITLE).first.wait_for(timeout=30000)
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)
     for _ in range(3):
         block = question_block(page)
         if block:
@@ -651,6 +669,15 @@ def main():
 
         block = open_ga6(page)
         if not block:
+            body = page.locator("body").inner_text() if page.locator("body").count() else ""
+            if QUESTION_TITLE in body:
+                notify("❌ I can see question 2's title but could not pick out its box. "
+                       "This is a code problem, not login. Send the Actions log to Claude.")
+                sys.exit(1)
+            seen = scrub(re.sub(r"\s+", " ", body))[:400]
+            buttons = scrub(", ".join(b.strip() for b in page.locator("button, a").all_inner_texts() if b.strip())[:300])
+            notify(f"🔍 What the robot sees -> URL: {urlparse(page.url).netloc}{urlparse(page.url).path} | "
+                   f"title: {page.title()[:80]} | text: {seen} | buttons/links: {buttons}")
             notify("❌ Could not find question 2 on the GA6 page. Most likely the saved login has expired "
                 "-> run save_login.py again and update LOGIN_STATE_B64.")
             sys.exit(1)
@@ -686,6 +713,8 @@ def main():
                     mark_done()
                     return
                 refresh = block.get_by_role("button", name=re.compile("Refresh", re.I))
+                if not refresh.count():
+                    refresh = block.get_by_text(re.compile(r"Refresh status", re.I))
                 if refresh.count():
                     refresh.first.click()
                     page.wait_for_timeout(3000)
