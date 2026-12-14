@@ -594,7 +594,9 @@ def question_block(page):
                 if loc.count():
                     block = loc.first
                     text = block.inner_text()
-                    if QUESTION_TITLE in text and (text.count("(1 mark)") + text.count(" marks)")) <= 1:
+                    marks = text.count("(1 mark)") + text.count(" marks)")
+                    if QUESTION_TITLE in text and (marks <= 1 or text.count("Best score") <= 1) \
+                            and "Check all" not in text:
                         return block
             except Exception:
                 continue
@@ -607,11 +609,16 @@ def best_score(block):
     return float(m.group(1)) if m else None
 
 
-def chart_link(block):
-    link = block.locator("a", has_text="Open your chart")
-    if not link.count():
-        link = block.locator("a[href*='questionData']")
-    return link.first if link.count() else None
+def chart_link(block, page=None):
+    for scope in [block] + ([page] if page is not None else []):
+        if scope is None:
+            continue
+        for sel in ("a:has-text('Open your chart')", "a[href*='questionData'][href*='night-chart']",
+                    "a[href*='questionData']"):
+            link = scope.locator(sel)
+            if link.count():
+                return link.first
+    return None
 
 
 def submit(page, link):
@@ -707,6 +714,11 @@ def main():
                         time.sleep(60)
                         continue
                 block = question_block(page)
+                if block is None:
+                    block = open_ga6(page)
+                    last_reload = time.time()
+                    if block is None:
+                        raise RuntimeError("question 2 box not found")
                 score = best_score(block)
                 if score is not None and score >= 1:
                     notify("🏆 Best score is already 1. Marking DONE, robot stops.")
@@ -715,10 +727,18 @@ def main():
                 refresh = block.get_by_role("button", name=re.compile("Refresh", re.I))
                 if not refresh.count():
                     refresh = block.get_by_text(re.compile(r"Refresh status", re.I))
-                if refresh.count():
-                    refresh.first.click()
-                    page.wait_for_timeout(3000)
+                try:
+                    if refresh.count() and refresh.first.is_visible():
+                        refresh.first.click(timeout=3000)
+                        page.wait_for_timeout(3000)
+                except Exception:
+                    pass  # no clickable Refresh button (e.g. chart already open) -> just look at the page
                 block = question_block(page)
+                if block is None:
+                    block = open_ga6(page)
+                    last_reload = time.time()
+                    if block is None:
+                        raise RuntimeError("question 2 box not found after refresh")
                 stats["score"] = best_score(block)
                 stats["ok"] += 1
                 stats["period_ok"] += 1
@@ -729,8 +749,10 @@ def main():
                     continue
                 stats["chart"] = "OPEN"
 
-                link_el = chart_link(block)
+                link_el = chart_link(block, page)
                 if not link_el:
+                    notify("🔍 Question 2 no longer says 'No chart', but I can't find the chart link. It says: "
+                           + scrub(re.sub(r"\s+", " ", block.inner_text()))[:600])
                     time.sleep(POLL_SECONDS)
                     continue
                 url = urljoin(page.url, link_el.get_attribute("href"))
