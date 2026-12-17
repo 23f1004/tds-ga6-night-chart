@@ -36,7 +36,7 @@ jobs:
       - name: Install Playwright + Chromium
         if: steps.done.outputs.done != '1'
         run: |
-          pip install -q playwright
+          pip install -q playwright pillow
           python -m playwright install --with-deps chromium
 
       - name: Run the agent
