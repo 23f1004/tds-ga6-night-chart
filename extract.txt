@@ -45,12 +45,14 @@ Secrets come from environment variables and are never printed:
 
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -101,6 +103,7 @@ def scrub(text):
 
 
 _LAST_SENT = {}
+_VISION_CACHE = {}
 
 
 def notify(msg):
@@ -124,6 +127,36 @@ def notify(msg):
         urllib.request.urlopen(req, timeout=20).read()
     except Exception as e:
         log(f"Telegram message failed: {type(e).__name__}")
+
+
+def send_telegram_file(filename, text, caption=""):
+    """Send a (scrubbed) text file to Telegram as a document, so a human/Claude can inspect it."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        return
+    boundary = "----nightchart" + str(int(time.time()))
+    data = scrub(text).encode("utf-8", "replace")
+    parts = []
+    for name, value in (("chat_id", chat), ("caption", scrub(caption)[:1000])):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: text/plain\r\n\r\n".encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendDocument", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception as e:
+        log(f"Telegram file failed: {type(e).__name__}")
+
+
+def plausible(vals):
+    """Revenue in whole dollars: at least 3 dates and not tiny index-like numbers (e.g. 2..18)."""
+    if len(vals) < 3:
+        return False
+    nums = [abs(v) for v in vals.values()]
+    return max(nums) >= 100 and len(set(nums)) > 1
 
 
 # --------------------------------------------------------------------------
@@ -363,7 +396,11 @@ def ask_llm(dump):
              "Return ONLY JSON: {\"assignment\": \"<the assignment ID shown on the page>\", "
              "\"values\": {\"D01\": 12345, ...}} with every date code and its EXACT revenue as a "
              "whole-dollar integer. Use exact values (tooltips / raw data), never axis ticks or "
-             "rounded '12.3k' labels. Ignore non-revenue series such as cost or target."},
+             "rounded '12.3k' labels. Ignore non-revenue series such as cost or target. "
+             "Small numbers like 2, 8, 16 are bar heights / bucket indexes, NOT revenue. If the "
+             "revenue is computed or decoded by the page's JavaScript (e.g. base + step*bucket, "
+             "base64, XOR, reversed strings, sorted/shuffled arrays), work it out exactly from the "
+             "inline scripts and return the final dollar amounts."},
             {"role": "user", "content": dump[:150000]},
         ],
     }
@@ -377,8 +414,249 @@ def ask_llm(dump):
         vals = {k: int(round(to_number(v))) for k, v in (data.get("values") or {}).items()
                 if CODE_RE.fullmatch(k) and to_number(v) is not None}
         return {"assignment": data.get("assignment"), "values": vals}
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            detail = ""
+        notify(f"⚠️ AI backup failed: HTTP {e.code} {detail}")
+        return None
     except Exception as e:
-        log(f"LLM fallback failed: {type(e).__name__}")
+        notify(f"⚠️ AI backup failed: {type(e).__name__}: {scrub(str(e))[:200]}")
+        return None
+
+
+# --------------------------------------------------------------------------
+# Value box reader: the exact value is shown as a tiny pixel-font picture
+# (5x7 bitmap digits). We click each date button, grab that picture and decode it
+# by matching the pixels against known digit shapes.
+# --------------------------------------------------------------------------
+from PIL import Image  # noqa: E402
+import io  # noqa: E402
+
+DIGIT_TEMPLATES = {"7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."], "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."], "3": ["####.", "....#", "....#", ".###.", "....#", "....#", "####."], "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."], "1": [".#.", "##.", ".#.", ".#.", ".#.", ".#.", "###"], "2": [".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"], "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."], "9": [".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."], "6": [".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."], "5": ["#####", "#....", "#....", "####.", "....#", "....#", "####."]}
+DIGIT_TEMPLATES = {d: tuple(v) for d, v in DIGIT_TEMPLATES.items()}
+
+
+def to_bits(img):
+    g = img.convert("L")
+    w, h = g.size
+    px = g.load()
+    vals = [px[x, y] for y in range(h) for x in range(w)]
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 40:
+        return None
+    thr = (lo + hi) / 2
+    # digits are the minority colour (dark on light normally; handle light-on-dark too)
+    dark = sum(v < thr for v in vals)
+    ink_is_dark = dark <= len(vals) / 2
+    bits = [[(px[x, y] < thr) == ink_is_dark for x in range(w)] for y in range(h)]
+    # remove "ink" touching the picture's edge (page background in rounded corners, borders)
+    stack = [(x, y) for x in range(w) for y in (0, h - 1)] + [(x, y) for y in range(h) for x in (0, w - 1)]
+    while stack:
+        x, y = stack.pop()
+        if 0 <= x < w and 0 <= y < h and bits[y][x]:
+            bits[y][x] = False
+            stack.extend(((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+    return bits, w, h
+
+
+def glyphs(img):
+    """Return list of trimmed glyph bitmaps (tuples of strings) left-to-right."""
+    r = to_bits(img)
+    if not r:
+        return []
+    bits, w, h = r
+    rows = [y for y in range(h) if any(bits[y])]
+    if not rows:
+        return []
+    y0, y1 = rows[0], rows[-1] + 1
+    cell = max(1, round((y1 - y0) / 7))
+    cols = [x for x in range(w) if any(bits[y][x] for y in range(y0, y1))]
+    # group columns into runs separated by gaps of at least ~1 cell
+    runs, start, prev = [], cols[0], cols[0]
+    for x in cols[1:]:
+        if x - prev > max(1, cell // 2):
+            runs.append((start, prev + 1)); start = x
+        prev = x
+    runs.append((start, prev + 1))
+    out = []
+    for a, b in runs:
+        ncol = max(1, round((b - a) / cell))
+        g = []
+        for i in range(7):
+            yy = min(h - 1, y0 + i * cell + cell // 2)
+            g.append("".join("#" if bits[yy][min(w - 1, a + j * cell + cell // 2)] else "." for j in range(ncol)))
+        out.append(tuple(g))
+    return out
+
+
+def decode(img, templates):
+    """Return (number_string, worst_distance). distance 0 = exact match."""
+    res, worst = "", 0
+    for g in glyphs(img):
+        best, bd = None, 10**9
+        for d, t in templates.items():
+            if len(t[0]) != len(g[0]):
+                continue
+            dist = sum(a != b for ra, rb in zip(t, g) for a, b in zip(ra, rb))
+            if dist < bd:
+                best, bd = d, dist
+        if best is None:
+            return None, 99
+        res += best
+        worst = max(worst, bd)
+    return res, worst
+
+
+MEDIA_JS = r"""
+() => {
+  const out = [];
+  document.querySelectorAll('img,canvas,svg').forEach((el, i) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 20 || r.height < 8 || r.width > 500 || r.height > 200) return;
+    let url = null;
+    try {
+      if (el.tagName === 'CANVAS') url = el.toDataURL('image/png');
+      else if (el.tagName === 'IMG' && el.complete && el.naturalWidth) {
+        const c = document.createElement('canvas');
+        c.width = el.naturalWidth; c.height = el.naturalHeight;
+        c.getContext('2d').drawImage(el, 0, 0); url = c.toDataURL('image/png');
+      }
+    } catch (e) { url = null; }
+    out.push({i, tag: el.tagName, url, x: r.x, y: r.y, w: r.width, h: r.height});
+  });
+  // boxes next to a label like "D08 · USD" (value may be divs / background images)
+  const label = Array.from(document.querySelectorAll('body *')).find(e =>
+      e.children.length === 0 && /^\s*D[0-9oO]{1,3}\s*[·.\-:]?\s*USD\s*$/i.test(e.textContent || ''));
+  let labelText = label ? label.textContent.trim() : null;
+  const sibs = [];
+  if (label) {
+    let node = label;
+    for (let up = 0; up < 3 && node && sibs.length === 0; up++, node = node.parentElement) {
+      for (const sib of (node.parentElement ? node.parentElement.children : [])) {
+        if (sib === node || sib.contains(label)) continue;
+        const r = sib.getBoundingClientRect();
+        if (r.width >= 20 && r.height >= 8 && r.width <= 500 && r.height <= 200)
+          sibs.push({x: r.x, y: r.y, w: r.width, h: r.height});
+      }
+    }
+  }
+  return {media: out, sibs, labelText};
+}
+"""
+
+DATE_BUTTON_JS = r"""
+() => Array.from(document.querySelectorAll('button, [role=button], a, li, span, div'))
+  .filter(e => /^\s*D[0-9oO]{1,3}\s*$/.test(e.innerText || '') && e.children.length === 0
+               && e.getBoundingClientRect().width > 0)
+  .map(e => (e.innerText || '').trim())
+"""
+
+
+def norm_code(text):
+    m = re.search(r"D\s*([0-9oOlI]{1,3})", text or "")
+    if not m:
+        return None
+    digits = m.group(1).translate(str.maketrans("oOlI", "0011"))
+    return "D" + digits.zfill(2)
+
+
+def png_from_dataurl(url):
+    return Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+
+
+def read_value_boxes(chart):
+    """Click every date button and decode the value picture. Returns (decoded, images)
+    decoded = {code: int}, images = [(code, png_bytes)] for the AI fallback."""
+    labels = chart.evaluate(DATE_BUTTON_JS)
+    seen, buttons = set(), []
+    for t in labels:
+        c = norm_code(t)
+        if c and c not in seen:
+            seen.add(c); buttons.append((c, t))
+    if not buttons:
+        log("value boxes: no date buttons found")
+        return {}, []
+    per_source = defaultdict(dict)     # source -> {code: value}
+    images = []
+    for code, text in buttons:
+        try:
+            el = chart.get_by_text(text, exact=True).first
+            el.scroll_into_view_if_needed(timeout=3000)
+            el.click(timeout=5000)
+        except Exception:
+            try:
+                chart.get_by_text(re.compile(r"^\s*" + re.escape(text) + r"\s*$")).first.click(timeout=5000)
+            except Exception:
+                continue
+        chart.wait_for_timeout(700)
+        found = chart.evaluate(MEDIA_JS)
+        shown = norm_code(found.get("labelText")) or code
+        pics = []
+        for m in found["media"]:
+            try:
+                if m["url"]:
+                    img = png_from_dataurl(m["url"])
+                else:
+                    img = Image.open(io.BytesIO(chart.locator("img,canvas,svg").nth(m["i"]).screenshot()))
+                pics.append((f"{m['tag']}#{m['i']}", img))
+            except Exception:
+                pass
+        for k, r in enumerate(found["sibs"]):
+            try:
+                clip = {"x": r["x"], "y": r["y"], "width": r["w"], "height": r["h"]}
+                pics.append((f"sib#{k}", Image.open(io.BytesIO(chart.screenshot(clip=clip)))))
+            except Exception:
+                pass
+        best_img = None
+        for src, img in pics:
+            num, dist = decode(img, DIGIT_TEMPLATES)
+            if num and len(num) >= 3 and dist <= 4:
+                per_source[src][shown] = (int(num), dist)
+                best_img = best_img or img
+        if best_img is None and pics:
+            best_img = pics[0][1]
+        if best_img is not None:
+            buf = io.BytesIO(); best_img.convert("RGB").save(buf, "PNG")
+            images.append((shown, buf.getvalue()))
+        else:  # nothing recognisable: keep a screenshot of the visible page for the AI
+            images.append((shown, chart.screenshot()))
+    if not per_source:
+        return {}, images
+    src = max(per_source, key=lambda k: (len(per_source[k]), len(set(v for v, _ in per_source[k].values()))))
+    decoded = {c: v for c, (v, _) in per_source[src].items()}
+    worst = max(d for _, d in per_source[src].values())
+    log(f"value boxes: decoded {len(decoded)}/{len(buttons)} dates from {src} (worst pixel mismatch {worst})")
+    return decoded, images
+
+
+def ask_llm_vision(images):
+    """Ask the AI to read the value pictures. images = [(code, png_bytes)]."""
+    token = os.environ.get("AIPIPE_TOKEN", "").strip()
+    if not token or not images:
+        return None
+    content = [{"type": "text", "text":
+                "Each picture shows a whole-dollar revenue number in a pixel font, for the date code "
+                "written before it. Read every number exactly. Return ONLY JSON like "
+                "{\"D01\": 12345, \"D02\": 67890}."}]
+    for code, png in images[:40]:
+        content.append({"type": "text", "text": code})
+        content.append({"type": "image_url", "image_url": {
+            "url": "data:image/png;base64," + base64.b64encode(png).decode(), "detail": "high"}})
+    body = {"model": os.environ.get("LLM_VISION_MODEL", "gpt-4.1-mini"),
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": content}]}
+    url = os.environ.get("LLM_URL", "https://aipipe.org/openai/v1/chat/completions")
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            data = json.loads(json.loads(r.read())["choices"][0]["message"]["content"])
+        return {norm_code(k): int(round(to_number(v))) for k, v in data.items()
+                if norm_code(k) and to_number(v) is not None}
+    except Exception as e:
+        notify(f"⚠️ AI picture reading failed: {type(e).__name__}: {scrub(str(e))[:200]}")
         return None
 
 
@@ -429,9 +707,34 @@ def read_chart(context, chart_url):
     info = chart.evaluate(COLLECT_JS)
     tips, frames = hover_sweep(chart)
     info_after = chart.evaluate(COLLECT_JS)  # some charts build data lazily
+    try:
+        box_vals, box_images = read_value_boxes(chart)
+    except Exception as e:
+        log(f"value boxes failed: {type(e).__name__}: {scrub(str(e))[:200]}")
+        box_vals, box_images = {}, []
+    try:
+        html = chart.content()
+    except Exception:
+        html = ""
     chart.close()
 
     candidates = []
+    # 0. the exact value pictures (best source on this assignment)
+    if box_vals:
+        candidates.append(("valuebox:pixel-decoder", box_vals))
+    key = hashlib.sha1(b"".join(png for _, png in box_images)).hexdigest() if box_images else None
+    if key and key in _VISION_CACHE:
+        vision = _VISION_CACHE[key]
+    else:
+        vision = ask_llm_vision(box_images) if box_images else None
+        if key and vision:
+            _VISION_CACHE[key] = vision
+    if vision:
+        candidates.append(("valuebox:ai-vision", vision))
+        if box_vals and vision != box_vals:
+            diff = {k: (box_vals.get(k), vision.get(k)) for k in set(box_vals) | set(vision)
+                    if box_vals.get(k) != vision.get(k)}
+            log(f"decoder and AI disagree on: {diff}")
     # a. chart library
     candidates += series_candidates(info["series"] + info_after["series"])
     # b. downloaded JSON / inline scripts
@@ -484,9 +787,13 @@ def read_chart(context, chart_url):
         "NETWORK:\n" + "\n".join(f"{p} {ct}\n{b[:20000]}" for p, ct, b in captured)[:40000],
         "INLINE SCRIPTS:\n" + "\n".join(info["scripts"])[:40000],
     ]))
+    rejected = [c for c in candidates if not plausible(c[1])]
+    for label, vals in rejected:
+        log(f"ignored {label}: values look like indexes, not revenue ({list(vals.values())[:6]})")
+    candidates = [c for c in candidates if plausible(c[1])]
     llm = ask_llm(dump) if (os.environ.get("AIPIPE_TOKEN") and (not candidates or not assignment)) else None
     if llm:
-        if llm["values"]:
+        if llm["values"] and plausible(llm["values"]):
             candidates.append(("llm", llm["values"]))
         if not assignment and llm.get("assignment"):
             assignment = llm["assignment"]
@@ -500,10 +807,16 @@ def read_chart(context, chart_url):
             unique.append((label, vals))
     if unique:
         top = max(len(v) for _, v in unique)
-        unique = [c for c in unique if len(c[1]) >= 0.9 * top] + [c for c in unique if len(c[1]) < 0.9 * top]
+        rank = lambda c: (0 if c[0].startswith("valuebox") and len(c[1]) >= 0.9 * top else
+                          1 if len(c[1]) >= 0.9 * top else 2)
+        unique.sort(key=rank)
     for label, vals in unique:
         log(f"candidate {label}: {len(vals)} dates")
-    return assignment, unique, dump
+    summary = "\n".join(f"{label}: {json.dumps(vals)}" for label, vals in unique) or "(no plausible candidates)"
+    summary += "\nREJECTED:\n" + "\n".join(f"{label}: {json.dumps(vals)}" for label, vals in rejected)
+    debug = ("ASSIGNMENT: " + str(assignment) + "\n\nCANDIDATES:\n" + summary + "\n\n" + dump
+             + "\n\nFULL PAGE HTML:\n" + html[:3_000_000])
+    return assignment, unique, dump, debug
 
 
 # --------------------------------------------------------------------------
@@ -647,10 +960,16 @@ def submit(page, link):
     btn.first.click()
     page.wait_for_timeout(15000)
     block = question_block(page)
-    for line in block.inner_text().splitlines():
+    text = block.inner_text()
+    for line in text.splitlines():
         if "score" in line.lower() or "correct" in line.lower() or "wrong" in line.lower():
             log("GA6 says: " + line.strip()[:200])
-    return best_score(block)
+    # the grader itself can fail (e.g. "Invalid redirect value ...") - that is not a wrong answer
+    after = text.split("Submit and grade")[-1] if "Submit and grade" in text else text
+    server_error = next((ln.strip() for ln in after.splitlines()
+                         if re.search(r"invalid redirect|error|failed|exception|timed? ?out|unavailable|"
+                                      r"try again|status 5\d\d|fetch", ln, re.I)), None)
+    return best_score(block), server_error
 
 
 def open_ga6(page):
@@ -707,6 +1026,8 @@ def main():
             return
 
         tried = set()
+        sent_debug = False
+        last_llm = 0.0
         last_reload = time.time()
         stats = {"ok": 0, "fail": 0, "last_ok": None, "chart": "Unavailable", "score": best_score(block),
                  "start": time.time(), "period_start": time.time(), "period_ok": 0, "period_fail": 0}
@@ -755,6 +1076,7 @@ def main():
                 stats["period_ok"] += 1
                 stats["last_ok"] = time.time()
                 if NO_CHART_TEXT in block.inner_text():
+                    sent_debug = False
                     stats["chart"] = "Unavailable"
                     time.sleep(POLL_SECONDS)
                     continue
@@ -771,16 +1093,23 @@ def main():
                     for v in vals:
                         mask(v)
                 notify("📈 Chart is OPEN! Reading it now...")
-                assignment, candidates, dump = read_chart(context, url)
+                assignment, candidates, dump, debug = read_chart(context, url)
+                if not sent_debug:
+                    send_telegram_file(f"chart-page-{datetime.now(IST):%d%b-%H%M}.txt", debug,
+                                       "Chart page snapshot (email/sign-in removed). Send this file to Claude "
+                                       "if the score is not 1.")
+                    sent_debug = True
                 if not assignment:
                     notify("⚠️ Could not find the assignment ID on the chart page; will retry.")
                     time.sleep(POLL_SECONDS)
                     continue
                 mask_free = [c for c in candidates if json.dumps(c[1], sort_keys=True) not in tried]
-                if not mask_free:
-                    # every library/tooltip answer already failed -> ask the LLM even if we have data
+                if not mask_free and time.time() - last_llm > 300:
+                    # every library/tooltip answer already failed -> ask the AI (at most every 5 min)
+                    last_llm = time.time()
                     llm = ask_llm(dump)
-                    if llm and llm["values"] and json.dumps(llm["values"], sort_keys=True) not in tried:
+                    if llm and llm["values"] and plausible(llm["values"]) \
+                            and json.dumps(llm["values"], sort_keys=True) not in tried:
                         mask_free = [("llm", llm["values"])]
                 if not mask_free:
                     notify("⚠️ No new candidate answers. Waiting and re-reading the chart.")
@@ -790,7 +1119,16 @@ def main():
                 tried.add(json.dumps(values, sort_keys=True))
                 notify(f"📝 Submitting answer from {label} with {len(values)} dates.")
                 link = publish(assignment, values, label)
-                score = submit(page, link)
+                score, server_error = submit(page, link)
+                tries = 0
+                while server_error and (score is None or score < 1) and tries < 8 and time.time() < deadline:
+                    tries += 1
+                    notify(f"⚠️ GA6 grader error (not our answer): {server_error[:200]} - "
+                           f"resubmitting the same link in 30 s (try {tries}/8)")
+                    time.sleep(30)
+                    score, server_error = submit(page, link)
+                if server_error and (score is None or score < 1):
+                    tried.discard(json.dumps(values, sort_keys=True))  # never graded -> may retry later
                 notify(f"🎯 Submitted {link}\nBest score after submit: {score}" + (" 🎉" if score and score >= 1 else ""))
                 if score is not None and score >= 1:
                     mark_done()
